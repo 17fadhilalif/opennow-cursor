@@ -1,0 +1,115 @@
+name: Build OpenNOW cursor DLL
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: OpenCloudGaming/OpenNOW
+          ref: v1.0.8
+      - name: Apply cursor patch
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git rm -rq --cached . && git reset -q --hard
+          cat > "$RUNNER_TEMP/cursor.patch" <<'PATCH'
+          diff --git a/native/opennow-streamer/crates/opennow-streamer-core/src/webrtc/mod.rs b/native/opennow-streamer/crates/opennow-streamer-core/src/webrtc/mod.rs
+          index b6eca55..9a13f31 100644
+          --- a/native/opennow-streamer/crates/opennow-streamer-core/src/webrtc/mod.rs
+          +++ b/native/opennow-streamer/crates/opennow-streamer-core/src/webrtc/mod.rs
+          @@ -469,6 +469,7 @@ impl Worker {
+                   let mut progress = Progress::new(Instant::now(), published_baseline);
+                   let mut input_origin = Instant::now();
+                   let mut input_state = input::InputState::default();
+          +        let mut local_cursor = false;
+                   let mut drops = QueueDropReports::new();
+                   let mut telemetry = Telemetry::new(Instant::now());
+                   let result = (|| -> Result<(), Failure> {
+          @@ -485,6 +486,14 @@ impl Worker {
+                                   self.emit("input-ready", json!({"protocolVersion":version}));
+                               }
+                               TransportEvent::InputUnavailable(message) => return Err(Failure { code:"webrtc-input-unavailable", message }),
+          +                    TransportEvent::Cursor(bytes) => {
+          +                        if !std::mem::replace(&mut local_cursor, true) {
+          +                            self.emit("cursor-capture", json!({"composited":false}));
+          +                        }
+          +                        if let Some(media) = &self.media {
+          +                            media.update_cursor(self.start_id.clone(), bytes);
+          +                        }
+          +                    }
+                               TransportEvent::Log(message) => self.emit("log", json!({"level":"info","message":message})),
+                               TransportEvent::Stats(stats) => telemetry.transport = stats,
+                           }
+          diff --git a/native/opennow-streamer/crates/opennow-streamer-transport/src/webrtc/input.rs b/native/opennow-streamer/crates/opennow-streamer-transport/src/webrtc/input.rs
+          index 4e3d641..df3149b 100644
+          --- a/native/opennow-streamer/crates/opennow-streamer-transport/src/webrtc/input.rs
+          +++ b/native/opennow-streamer/crates/opennow-streamer-transport/src/webrtc/input.rs
+          @@ -33,6 +33,7 @@ pub(super) fn validate_packet(bytes: &[u8]) -> Result<u32, TransportError> {
+           pub(super) struct InputChannels {
+               reliable: ChannelId,
+               partial: ChannelId,
+          +    pub(super) cursor: ChannelId,
+           }
+           
+           #[cfg(test)]
+          @@ -148,7 +149,16 @@ impl InputChannels {
+                       reliability: Reliability::MaxPacketLifetime { lifetime },
+                       ..Default::default()
+                   });
+          -        Self { reliable, partial }
+          +        // GFN hands cursor drawing to the client once this channel is negotiated.
+          +        let cursor = rtc.direct_api().create_data_channel(ChannelConfig {
+          +            label: "cursor_channel".to_owned(),
+          +            ..Default::default()
+          +        });
+          +        Self {
+          +            reliable,
+          +            partial,
+          +            cursor,
+          +        }
+               }
+           
+               pub(super) fn send(self, rtc: &mut Rtc, bytes: &[u8], partially_reliable: bool) -> bool {
+          diff --git a/native/opennow-streamer/crates/opennow-streamer-transport/src/webrtc/mod.rs b/native/opennow-streamer/crates/opennow-streamer-transport/src/webrtc/mod.rs
+          index 5835a9a..921f402 100644
+          --- a/native/opennow-streamer/crates/opennow-streamer-transport/src/webrtc/mod.rs
+          +++ b/native/opennow-streamer/crates/opennow-streamer-transport/src/webrtc/mod.rs
+          @@ -135,6 +135,7 @@ pub enum TransportEvent {
+               Disconnected(String),
+               InputReady(u16),
+               InputUnavailable(String),
+          +    Cursor(Vec<u8>),
+               Log(String),
+               Stats(TransportStats),
+           }
+          @@ -978,6 +979,12 @@ impl TransportWorker {
+                               self.emit(TransportEvent::InputReady(version))?;
+                           }
+                       }
+          +            Event::ChannelData(data) if data.id == self.channels.cursor => {
+          +                // Short predefined-cursor messages are valid here; the renderer bounds-checks the rest.
+          +                if data.data.len() >= 2 && data.data[0] <= 1 {
+          +                    self.emit(TransportEvent::Cursor(data.data))?;
+          +                }
+          +            }
+                       Event::ChannelData(data) => {
+                           if let Some(version) = self.input.channel_data(self.channels, data.id, &data.data) {
+                               self.input_ready.store(true, Ordering::Release);
+          PATCH
+          git apply --verbose "$RUNNER_TEMP/cursor.patch"
+      - name: Build DLL
+        shell: bash
+        env:
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release --lib -p opennow-streamer-ffi --target x86_64-pc-windows-msvc --manifest-path native/opennow-streamer/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opennow-cursor-dll
+          path: native/opennow-streamer/target/x86_64-pc-windows-msvc/release/opennow_streamer_ffi.dll
+          if-no-files-found: error
