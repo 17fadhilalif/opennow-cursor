@@ -1,0 +1,114 @@
+name: Build OpenNOW cursor diagnostic DLL
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: OpenCloudGaming/OpenNOW
+          ref: v1.0.8
+      - name: Apply cursor diagnostic patch
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git rm -rq --cached . && git reset -q --hard
+          cat > "$RUNNER_TEMP/cursor.patch" <<'PATCH'
+          diff --git a/native/opennow-streamer/crates/opennow-streamer-core/src/lib.rs b/native/opennow-streamer/crates/opennow-streamer-core/src/lib.rs
+          index fdb346a8..2e4d3cfc 100644
+          --- a/native/opennow-streamer/crates/opennow-streamer-core/src/lib.rs
+          +++ b/native/opennow-streamer/crates/opennow-streamer-core/src/lib.rs
+          @@ -3098,6 +3098,33 @@ fn mouse_settings_packet(settings: MouseSettings, state: &NvstMediaFeedbackState
+           }
+
+           fn captured_input_packet(input: CapturedInput, timestamp_us: u64) -> Vec<u8> {
+          +    trace_mouse_mode(&input);
+          +    captured_input_packet_inner(input, timestamp_us)
+          +}
+          +
+          +/// Diagnostic build: logs which mouse mode (5 absolute, 7 relative) the shell uses and every click.
+          +fn trace_mouse_mode(input: &CapturedInput) {
+          +    use std::sync::atomic::{AtomicU8, Ordering};
+          +    static MODE: AtomicU8 = AtomicU8::new(0);
+          +    let log = |message: String| opennow_streamer_protocol::log::log_async("INFO", "mouse-mode", &message);
+          +    match *input {
+          +        CapturedInput::MouseMove { .. } if MODE.swap(7, Ordering::Relaxed) != 7 => {
+          +            log("mode=relative type=7".to_owned())
+          +        }
+          +        CapturedInput::MouseAbsolute { x, y, width, height }
+          +            if MODE.swap(5, Ordering::Relaxed) != 5 =>
+          +        {
+          +            log(format!("mode=absolute type=5 x={x} y={y} viewport={width}x{height}"))
+          +        }
+          +        CapturedInput::MouseButton { button, pressed: true } => log(format!(
+          +            "click button={button} mode={}",
+          +            MODE.load(Ordering::Relaxed)
+          +        )),
+          +        _ => {}
+          +    }
+          +}
+          +
+          +fn captured_input_packet_inner(input: CapturedInput, timestamp_us: u64) -> Vec<u8> {
+               match input {
+                   CapturedInput::Text(_) => unreachable!("text uses typed transport submission"),
+                   CapturedInput::Key {
+          diff --git a/native/opennow-streamer/crates/opennow-streamer-transport/src/nvst.rs b/native/opennow-streamer/crates/opennow-streamer-transport/src/nvst.rs
+          index 6a29ff22..45b374be 100644
+          --- a/native/opennow-streamer/crates/opennow-streamer-transport/src/nvst.rs
+          +++ b/native/opennow-streamer/crates/opennow-streamer-transport/src/nvst.rs
+          @@ -5,6 +5,18 @@
+           //! Annex-B access units. Standard Opus RTP and the existing input data-channel contract
+           //! use the negotiated DTLS bundle. NVIDIA's systematic Reed-Solomon video FEC is repaired before
+           //! access-unit assembly so isolated UDP loss does not flush the hardware decoder reference chain.
+          +// Diagnostic build: copy cursor traces into native-streamer.log (release builds drop stderr).
+          +macro_rules! eprintln {
+          +    ($($arg:tt)*) => {{
+          +        let line = format!($($arg)*);
+          +        if line.contains("ursor") {
+          +            opennow_streamer_protocol::log::diagnostic("INFO", "nvst-cursor", &line);
+          +        } else {
+          +            std::eprintln!("{line}");
+          +        }
+          +    }};
+          +}
+          +
+
+           use std::collections::{BTreeMap, VecDeque};
+           use std::fmt;
+          diff --git a/native/opennow-streamer/crates/opennow-streamer-transport/src/nvst_cursor.rs b/native/opennow-streamer/crates/opennow-streamer-transport/src/nvst_cursor.rs
+          index 7c40be7b..153194cd 100644
+          --- a/native/opennow-streamer/crates/opennow-streamer-transport/src/nvst_cursor.rs
+          +++ b/native/opennow-streamer/crates/opennow-streamer-transport/src/nvst_cursor.rs
+          @@ -1,3 +1,15 @@
+          +// Diagnostic build: copy cursor traces into native-streamer.log (release builds drop stderr).
+          +macro_rules! eprintln {
+          +    ($($arg:tt)*) => {{
+          +        let line = format!($($arg)*);
+          +        if line.contains("ursor") {
+          +            opennow_streamer_protocol::log::diagnostic("INFO", "nvst-cursor", &line);
+          +        } else {
+          +            std::eprintln!("{line}");
+          +        }
+          +    }};
+          +}
+          +
+           use std::time::{Duration, Instant};
+
+           const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+          PATCH
+          git apply --verbose "$RUNNER_TEMP/cursor.patch"
+      - name: Build DLL
+        shell: bash
+        env:
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release --lib -p opennow-streamer-ffi --target x86_64-pc-windows-msvc --manifest-path native/opennow-streamer/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opennow-cursor-diagnostic-dll
+          path: native/opennow-streamer/target/x86_64-pc-windows-msvc/release/opennow_streamer_ffi.dll
+          if-no-files-found: error
